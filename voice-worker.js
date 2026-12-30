@@ -2701,7 +2701,7 @@ async function escolherDispositivo(preferencia) {
   return temNavegador ? "wasm" : "cpu";
 }
 
-// voice-worker.js
+// voice-worker-v7.js
 import { env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js";
 env.allowLocalModels = false;
 env.useBrowserCache = true;
@@ -2710,6 +2710,33 @@ env.backends.onnx.wasm.proxy = false;
 env.backends.onnx.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/";
 var model;
 var busy = false;
+function captionPhrases(text) {
+  const result = [];
+  for (const sentence of dividirEmSentencas(text)) {
+    let words = sentence.trim().split(/\s+/).filter(Boolean);
+    while (words.length) {
+      if (words.length <= 11 && words.join(" ").length <= 78) {
+        result.push(words.join(" "));
+        break;
+      }
+      let n = 0, chars = 0;
+      while (n < words.length && n < 11 && (chars + words[n].length + (n ? 1 : 0) <= 78 || n === 0)) {
+        chars += words[n].length + (n ? 1 : 0);
+        n++;
+      }
+      let cut = n;
+      for (let i = n - 1; i >= Math.max(3, n - 5); i--) {
+        if (/[,;:—]$/.test(words[i])) {
+          cut = i + 1;
+          break;
+        }
+      }
+      if (words.length - cut < 3 && words.length <= 13 && words.join(" ").length <= 92) cut = words.length;
+      result.push(words.splice(0, Math.max(1, cut)).join(" "));
+    }
+  }
+  return result;
+}
 self.onmessage = async ({ data }) => {
   if (busy) return;
   busy = true;
@@ -2726,15 +2753,26 @@ self.onmessage = async ({ data }) => {
       } });
     }
     tell("Gerando a narra\xE7\xE3o no celular\u2026");
-    const pieces = [];
-    for await (const parte of model.falarEmFluxo(text, { voz: data.voice, velocidade: 1.04 })) {
-      pieces.push(parte.audio);
-      tell("Gerando a narra\xE7\xE3o\u2026 " + pieces.length + " trecho(s) pronto(s)");
+    const pieces = [], segments = [];
+    const phrases = data.timedCaptions ? captionPhrases(text) : [text];
+    let cursor = 0;
+    for (const phrase of phrases) {
+      let start = null, end = null;
+      for await (const parte of model.falarEmFluxo(phrase, { voz: data.voice, velocidade: 1.04 })) {
+        if (!parte.audio?.amostras?.length) continue;
+        if (pieces.length) cursor += 0.06;
+        if (start === null) start = cursor;
+        pieces.push(parte.audio);
+        cursor += parte.audio.duracao;
+        end = cursor;
+        tell("Gerando a narra\xE7\xE3o\u2026 " + pieces.length + " trecho(s) pronto(s)");
+      }
+      if (data.timedCaptions && start !== null && end > start) segments.push({ text: phrase, start, end });
     }
     const audio = Audio.concatenar(pieces, 0.06);
     if (!(audio.duracao > 0 && audio.duracao <= 180)) throw new Error("Narra\xE7\xE3o vazia ou longa demais.");
     const wav = audio.paraWav();
-    self.postMessage({ kind: "result", wav, duration: audio.duracao }, [wav]);
+    self.postMessage({ kind: "result", wav, duration: audio.duracao, segments }, [wav]);
   } catch (e) {
     self.postMessage({ kind: "error", message: String(e?.message || e) });
   } finally {
